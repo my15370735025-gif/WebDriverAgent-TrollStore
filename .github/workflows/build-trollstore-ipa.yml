@@ -1,0 +1,99 @@
+name: Build WebDriverAgent IPA for TrollStore
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build WDA IPA for TrollStore (arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "16.4"
+
+      - name: Build WebDriverAgentRunner (Debug, arm64, unsigned)
+        run: |
+          xcodebuild clean build-for-testing \
+            -project WebDriverAgent.xcodeproj \
+            -derivedDataPath appium_wda_ios \
+            -scheme WebDriverAgentRunner \
+            -destination "generic/platform=iOS" \
+            -configuration Debug \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            CODE_SIGNING_ALLOWED=NO \
+            ARCHS=arm64
+
+      - name: Ad-hoc sign with get-task-allow and package IPA
+        run: |
+          rm -rf Payload WebDriverAgent.ipa
+          mkdir -p Payload
+          cp -R appium_wda_ios/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app Payload/
+
+          # Exclude runner top-level Frameworks so XCTest resolves from mounted DeveloperDiskImage,
+          # and remove any dSYM bundles to avoid TrollStore ldid Error 175.
+          rm -rf Payload/WebDriverAgentRunner-Runner.app/Frameworks/*
+          find Payload -name "*.dSYM" -exec rm -rf {} +
+
+          cat << 'EOF' > entitlements.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>application-identifier</key>
+              <string>TROLLSTORE.com.facebook.WebDriverAgentRunner.xctrunner</string>
+              <key>com.apple.developer.team-identifier</key>
+              <string>TROLLSTORE</string>
+              <key>get-task-allow</key>
+              <true/>
+              <key>task_for_pid-allow</key>
+              <true/>
+              <key>keychain-access-groups</key>
+              <array>
+                  <string>TROLLSTORE.com.facebook.WebDriverAgentRunner.xctrunner</string>
+              </array>
+          </dict>
+          </plist>
+          EOF
+
+          for fw in Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest/Frameworks/*.framework; do
+            if [ -d "$fw" ]; then
+              codesign --force --sign - --timestamp=none "$fw"
+            fi
+          done
+          codesign --force --sign - --timestamp=none Payload/WebDriverAgentRunner-Runner.app/PlugIns/WebDriverAgentRunner.xctest
+          codesign --force --sign - --timestamp=none --entitlements entitlements.plist Payload/WebDriverAgentRunner-Runner.app
+          codesign -d --entitlements :- Payload/WebDriverAgentRunner-Runner.app
+
+          zip -qry WebDriverAgent.ipa Payload
+          ls -lh WebDriverAgent.ipa
+
+      - name: Upload WebDriverAgent.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebDriverAgent-TrollStore-IPA
+          path: WebDriverAgent.ipa
+          retention-days: 30
+
+      - name: Publish direct IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.0.0-trollstore WebDriverAgent.ipa \
+            --repo "${{ github.repository }}" \
+            --title "WebDriverAgent IPA for TrollStore (iOS 16)" \
+            --notes "Ad-hoc signed with get-task-allow for TrollStore + tidevice." \
+            2>/dev/null || \
+          gh release upload v1.0.0-trollstore WebDriverAgent.ipa \
+            --repo "${{ github.repository }}" \
+            --clobber
